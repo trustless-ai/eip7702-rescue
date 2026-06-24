@@ -1,0 +1,13 @@
+{
+  "name": "eip7702-rescue",
+  "version": "0.1.0",
+  "description": "Forensic MCP + hardened delegate for atomic EIP-7702 asset rescue (key-free diagnose/scan/simulate; human-gated execute).",
+  "license": "CC0-1.0",
+  "type": "module",
+  "bin": { "eip7702-rescue-mcp": "mcp/server.mjs" },
+  "scripts": {
+    "mcp": "node mcp/server.mjs",
+    "build": "forge build"
+  },
+  "engines": { "node": ">=20" }
+}
