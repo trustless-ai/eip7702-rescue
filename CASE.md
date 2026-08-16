@@ -20,7 +20,7 @@ cold storage, end-to-end on Ethereum mainnet, for ~12 cents.
 ## On-chain record (mainnet)
 | step | tx | block |
 |---|---|---|
-| deploy RescueDelegate `0xE4De38fB…3073` | (creation) | — |
+| deploy **first-generation delegate** `0xE4De38fB…3073` — open destination, *not* the hardened `RescueDelegate` shipped in this repo (see below) | (creation) | — |
 | atomic rescue `#553` + `#556` → Ledger | `0x187a592a329b46a6e29ca488a0a25b5259257dd92d37f3297ba669073dbfaadd` | 25386505 |
 | sweep `#557`–`#565` → Ledger | `0x35641d7d9a836176e048a5dd9a95d03a29754d81fa387924b20418db02e75e0b` | 25386554 |
 | clear delegation → `0x0` | `0x941bf7a9a487d3cb46cba10e3a9ba04c64b6e347498a831bc7f62abe2b6c558d` | 25386555 |
