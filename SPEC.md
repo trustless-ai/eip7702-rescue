@@ -38,10 +38,28 @@ the authorization becomes invalid and is skipped, the EOA stays delegated to the
 `rescue()` call reverts. The assets stay where they were. Reproduced on a local Prague chain
 (Echo-Merlini/independent-runs, `runs/2026-12-09-eip7702-rescue-vs-8373`, scenario S5).
 
-So a live rescue MUST be submitted privately (e.g. a Flashbots bundle via `flashbots_send_bundle`)
-with revert protection, so it either lands as signed or is not included at all, and is never
-broadcast to the public mempool. If it fails, re-sign the authorization for the new nonce and resend.
-`build_rescue_plan` should emit the bundle route, not a public `cast send`.
+So a live rescue MUST be submitted privately, with revert protection, so it either lands as signed or
+is not included at all, and it is never broadcast to the public mempool. `build_rescue_plan` emits
+that route:
+
+1. The victim signs the authorization for the EOA's **current** nonce (the sponsor sends the
+   transaction, so it is not nonce + 1).
+2. The sponsor builds and signs the type-4 transaction **offline** (`cast mktx` with explicit nonce,
+   chain id, gas limit and fees), so no RPC sees the authorization before it is submitted. Gas is
+   checked on a fork (`simulate_rescue`), not estimated against a public RPC.
+3. Immediately before submitting, check that the EOA nonce still equals the authorization nonce. If
+   it moved, the authorization is void: re-sign for the new nonce and rebuild, keeping the same
+   sponsor nonce so only one version can ever land.
+4. Submit through a private route that drops reverting transactions: Flashbots Protect
+   (`rpc.flashbots.net`, `rpc-sepolia.flashbots.net`) by default, or a Flashbots bundle
+   (`eth_sendBundle`, one transaction, no `revertingTxHashes`, a target block). On other chains the
+   caller must name a route; the plan never falls back to a public RPC.
+
+The plan steps were run against a local Prague chain with the stolen key front-running: the nonce
+check reports the stale authorization, the re-signed transaction lands, and the stale one, if sent
+anyway, reverts and saves nothing (Echo-Merlini/independent-runs,
+`runs/2026-12-10-eip7702-rescue-private-route`). The relay's own privacy and revert-dropping can't
+be exercised offline and are not covered by that run.
 
 ### Hardened delegate (`contracts/RescueDelegate.sol`)
 
@@ -109,9 +127,13 @@ balance only (pair with an indexer/OpenSea for unbounded discovery).
 Forks mainnet, deploys the hardened delegate to `safe`, simulates the EOA delegated to it, executes
 `rescue`, and asserts every id moves `eoa → safe`. Returns per-id `{ before, after, ok }` and overall `ok`.
 
-### `build_rescue_plan(eoa, safe, wrap, ids[], sponsor?)`
-Returns the deploy → sign-auth → atomic-type-4 → (optional clear) sequence with concrete CLI and the
-`rescue` calldata. **Plan only**; nothing is signed or broadcast.
+### `build_rescue_plan(eoa, safe, wrap, ids[], sponsor?, rpc?, privateRpc?, …)`
+Returns the private-route sequence from §2 with concrete CLI: deploy the delegate → sign the
+authorization for the current EOA nonce → build the type-4 transaction offline → nonce check →
+private submission → confirm or retry → (optional) clear the delegation. With `rpc` it reads the chain
+id, both nonces and the base fee (read-only) and predicts the delegate's address; `chainId`,
+`eoaNonce`, `sponsorNonce`, `gasLimit`, `maxFeeGwei` and `tipGwei` can be given instead.
+**Plan only**; nothing is signed or broadcast.
 
 ## 5. Composition with the recovery-standards family
 
