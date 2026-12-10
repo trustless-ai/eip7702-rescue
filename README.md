@@ -16,7 +16,7 @@ ever holding a private key. Firing the real rescue is a deliberate, separate hum
 | `diagnose_7702` | is an address 7702-delegated, and to what? | none (read-only) |
 | `scan_nfts` | which token ids does an address still hold? | none (read-only) |
 | `simulate_rescue` | prove ids land at `safe` via the atomic rescue, on a throwaway fork | none |
-| `build_rescue_plan` | emit the exact tx sequence + calldata for the real run | none (no broadcast) |
+| `build_rescue_plan` | emit the exact steps for the real run: offline-built type-4 tx, nonce check, private submission | none (no broadcast) |
 
 ## Quickstart
 ```bash

@@ -11,7 +11,7 @@
 //   scan_nfts         — which token ids of a collection does an address still hold? read-only
 //   simulate_rescue   — prove on a fork that ids land at SAFE via the atomic 7702 rescue
 //                       (uses anvil cheatcodes — needs NO victim private key)
-//   build_rescue_plan — emit the exact tx sequence + calldata for the real run (no broadcast)
+//   build_rescue_plan — emit the exact private-submission steps for the real run (no broadcast)
 
 import { execFileSync, spawn } from "node:child_process";
 import { homedir } from "node:os";
@@ -91,25 +91,104 @@ function simulate_rescue({ eoa, safe, wrap, ids, rpc = DEFAULT_RPC }) {
   }
 }
 
-function build_rescue_plan({ eoa, safe, wrap, ids, sponsor = "<sponsor address>" }) {
-  const rescueCalldata = sh("cast", ["calldata", "rescue(address,uint256[])", wrap, `[${ids.join(",")}]`]);
+// Private submission routes with revert protection: a transaction that would revert is not included.
+// Only chains listed here get a default; anywhere else the caller must name a private route.
+const PRIVATE_RPC = { 1: "https://rpc.flashbots.net", 11155111: "https://rpc-sepolia.flashbots.net" };
+const GWEI = 1_000_000_000n;
+
+// The front-running window is BEFORE the rescue transaction (SPEC.md §2): the authorization is signed
+// for the EOA's current nonce, so any transaction from the stolen key bumps the nonce and voids it.
+// So the plan never broadcasts publicly: the sponsor builds the signed type-4 transaction OFFLINE
+// (explicit nonce, gas and fees, so no RPC ever sees the authorization before it is submitted), checks
+// the EOA nonce, then submits through a private route that drops reverting transactions.
+function build_rescue_plan({ eoa, safe, wrap, ids, sponsor = "<SPONSOR_ADDRESS>", rpc, privateRpc,
+                             chainId, eoaNonce, sponsorNonce, gasLimit, maxFeeGwei, tipGwei = 2 }) {
+  if (!Array.isArray(ids) || ids.length === 0) throw new Error("ids must be a non-empty array of token ids");
+  const idList = `[${ids.join(",")}]`;
+  const rescueCalldata = sh("cast", ["calldata", "rescue(address,uint256[])", wrap, idList]);
+  const isAddr = (a) => /^0x[0-9a-fA-F]{40}$/.test(String(a));
+
+  // Read-only lookups (optional): chain id, both nonces, base fee. Nothing here is secret.
+  const read = {};
+  if (rpc) {
+    if (chainId === undefined) chainId = Number(sh("cast", ["chain-id", "--rpc-url", rpc]));
+    if (eoaNonce === undefined) eoaNonce = Number(sh("cast", ["nonce", eoa, "--rpc-url", rpc]));
+    if (sponsorNonce === undefined && isAddr(sponsor)) sponsorNonce = Number(sh("cast", ["nonce", sponsor, "--rpc-url", rpc]));
+    if (maxFeeGwei === undefined) {
+      const base = BigInt(sh("cast", ["base-fee", "--rpc-url", rpc]));
+      maxFeeGwei = Number((2n * base + BigInt(tipGwei) * GWEI + GWEI - 1n) / GWEI);   // 2x base + tip, rounded up
+      read.baseFeeWei = base.toString();
+    }
+    read.rpc = rpc; read.note = "read-only lookups; re-read the EOA nonce immediately before submitting (step 4)";
+  }
+  const known = (v) => v !== undefined && v !== null;
+  const CID = known(chainId) ? String(chainId) : "<CHAIN_ID>";
+  const EN = known(eoaNonce) ? String(eoaNonce) : "<EOA_NONCE>";
+  // the delegate deploy is the sponsor's next transaction, so its address is known before it is mined
+  const deployNonce = known(sponsorNonce) ? Number(sponsorNonce) : null;
+  const RD = deployNonce !== null && isAddr(sponsor)
+    ? sh("cast", ["compute-address", sponsor, "--nonce", String(deployNonce)]).split(/\s+/).pop()
+    : "<RESCUE_DELEGATE>";
+  const SN = deployNonce !== null ? String(deployNonce + 1) : "<SPONSOR_NONCE_AFTER_DEPLOY>";
+  const G = String(gasLimit ?? 100000 + 60000 * ids.length);
+  const MAXFEE = known(maxFeeGwei) ? `${maxFeeGwei}gwei` : "<MAX_FEE>gwei";
+  const TIP = `${tipGwei}gwei`;
+  const PRIV = privateRpc ?? PRIVATE_RPC[chainId] ?? "<PRIVATE_RPC>";
+  const READ = rpc ?? "<READ_RPC>";
+
   return {
-    WARNING: "This is a PLAN ONLY. Nothing is signed or broadcast. Executing the real rescue " +
-             "is a separate, deliberate human step requiring the victim EOA key (to sign the 7702 " +
-             "authorization) and a funded sponsor key. Verify every field before broadcasting.",
+    WARNING: "PLAN ONLY. Nothing is signed or broadcast by this tool. The real rescue needs the victim EOA key " +
+             "(to sign the 7702 authorization) and a funded sponsor key, used by a person, deliberately. " +
+             "NEVER send the rescue transaction to a public RPC or mempool: anyone holding the stolen key can " +
+             "void it by sending any transaction from the EOA first (SPEC.md §2, scenario S5).",
+    parameters: { eoa, safe, wrap, ids, sponsor, chainId: CID, authNonce: EN, rescueDelegate: RD,
+                  rescueTxSponsorNonce: SN, gasLimit: G, maxFee: MAXFEE, tip: TIP, privateRpc: PRIV, ...(rpc ? { read } : {}) },
     steps: [
-      { n: 1, action: "deploy RescueDelegate", from: sponsor, constructorArgs: { safe },
-        note: "destination is immutable; the delegate can only ever move assets to `safe`" },
-      { n: 2, action: "victim EOA signs 7702 authorization", authority: eoa, delegateTo: "<RescueDelegate from step 1>",
-        cli: `cast wallet sign-auth <RescueDelegate> --private-key <EOA_KEY>` },
-      { n: 3, action: "sponsor sends ONE atomic type-4 tx (auth + rescue)", from: sponsor, to: eoa,
-        cli: `cast send ${eoa} "rescue(address,uint256[])" ${wrap} "[${ids.join(",")}]" --auth <AUTH> --private-key <SPONSOR_KEY>`,
-        rescueCalldata },
-      { n: 4, action: "(optional hygiene) clear delegation", cli: `cast send ${eoa} --auth $(cast wallet sign-auth 0x0 ...) --private-key <SPONSOR_KEY>`,
-        note: "with the hardened immutable-destination delegate this is optional, not required for safety" },
+      { n: 1, action: "deploy RescueDelegate (immutable destination = safe)", from: sponsor,
+        // --constructor-args takes every argument after it, so it must come last
+        cli: `forge create contracts/RescueDelegate.sol:RescueDelegate --private-key <SPONSOR_KEY> --rpc-url ${READ} --broadcast` +
+             (deployNonce !== null ? ` --nonce ${deployNonce}` : "") + ` --constructor-args ${safe}`,
+        expect: RD.startsWith("<") ? "note the deployed address: it is <RESCUE_DELEGATE> below" : `deployed to ${RD} (sponsor nonce ${deployNonce})`,
+        note: "safe to send publicly: the delegate can only ever move assets to `safe`, and deploying it does not touch the EOA. " +
+              "It does show intent; if that matters, deploy from a fresh sponsor address." },
+      { n: 2, action: "victim signs the 7702 authorization for the EOA's CURRENT nonce", authority: eoa,
+        cli: `cast wallet sign-auth ${RD} --nonce ${EN} --chain ${CID} --private-key <EOA_KEY>`,
+        output: "<AUTH>",
+        note: "the sponsor sends the transaction, so the authorization nonce is the EOA's current nonce (not +1)" },
+      { n: 3, action: "sponsor builds and signs the type-4 rescue transaction OFFLINE (not sent)", from: sponsor, to: eoa,
+        cli: `cast mktx ${eoa} "rescue(address,uint256[])" ${wrap} "${idList}" --auth <AUTH> --nonce ${SN} --chain ${CID} ` +
+             `--gas-limit ${G} --gas-price ${MAXFEE} --priority-gas-price ${TIP} --private-key <SPONSOR_KEY>`,
+        output: "<RAW_TX>", txHash: "cast keccak <RAW_TX>", rescueCalldata,
+        note: "nonce, gas and fees are explicit so no RPC sees the authorization before it is submitted. " +
+              "Check the gas limit on a fork first (simulate_rescue), not by estimating against a public RPC." },
+      { n: 4, action: "immediately before submitting: is the authorization still valid?",
+        cli: `[ "$(cast nonce ${eoa} --rpc-url ${READ})" = "${EN}" ] && echo FRESH || echo STALE`,
+        expect: "FRESH",
+        note: "STALE means a transaction from the stolen key bumped the EOA nonce, so the authorization is void and the " +
+              "rescue would revert. Go back to step 2 with the new nonce and rebuild step 3 (same sponsor nonce)." },
+      { n: 5, action: "submit PRIVATELY, with revert protection",
+        cli: `cast publish <RAW_TX> --rpc-url ${PRIV}`,
+        note: PRIV.startsWith("<")
+          ? "no default private route is known for this chain: name one (privateRpc) that keeps the transaction out of the public " +
+            "mempool and drops it if it would revert. Do not fall back to a public RPC."
+          : "this route keeps the transaction out of the public mempool and does not include it if it would revert. " +
+            "A Flashbots bundle (eth_sendBundle, one transaction, no revertingTxHashes, a target block) is the equivalent advanced route." },
+      { n: 6, action: "confirm, or retry",
+        cli: `cast receipt $(cast keccak <RAW_TX>) --rpc-url ${READ} && ` +
+             ids.map((id) => `cast call ${wrap} "ownerOf(uint256)(address)" ${id} --rpc-url ${READ}`).join(" && "),
+        expect: `status 1, and every id owned by ${safe}`,
+        note: "not included after a few blocks: run step 4 again. STALE: steps 2-3 again with the new nonce. FRESH: rebuild step 3 " +
+              "with a higher fee and resubmit (same sponsor nonce, so only one version can ever land)." },
+      { n: 7, action: "(optional hygiene) clear the delegation, by the same private route",
+        cli: `cast mktx ${eoa} --auth $(cast wallet sign-auth 0x0000000000000000000000000000000000000000 --nonce <EOA_NONCE_NOW> --chain ${CID} --private-key <EOA_KEY>) ` +
+             `--nonce <SPONSOR_NONCE_NOW> --chain ${CID} --gas-limit 60000 --gas-price ${MAXFEE} --priority-gas-price ${TIP} --private-key <SPONSOR_KEY>  # then step 4-5`,
+        note: "with the immutable-destination delegate this is optional, not required for safety" },
     ],
-    atomicity: "Steps 2+3 are a single transaction: the 7702 authorization is processed before the call, " +
-               "so the sweeper is replaced AND the assets leave in the same block — no window, even with a compromised key.",
+    atomicity: "Inside the transaction there is no window: the authorization is processed before the call, so the sweeper " +
+               "is replaced and the assets leave together. The window is before it, which is why steps 3-5 keep it private.",
+    agentIdentity: "If a rescued token is an agent identity (ERC-8004 / ERC-8373), the stolen key can also anchor a " +
+                   "terminal_owner record before the rescue lands, ending the identity even though the token is saved. " +
+                   "Treat the identity as possibly lost if the attacker acts first (SPEC.md §2).",
   };
 }
 
@@ -135,10 +214,14 @@ const TOOLS = {
     handler: simulate_rescue,
   },
   build_rescue_plan: {
-    description: "Emit the exact transaction sequence + calldata for the real rescue. PLAN ONLY — does not sign or broadcast anything.",
+    description: "Emit the exact steps for the real rescue: sign the 7702 authorization, build the type-4 transaction offline, check the EOA nonce, submit through a private route with revert protection (never the public mempool). PLAN ONLY: does not sign or broadcast anything.",
     inputSchema: { type: "object", required: ["eoa", "safe", "wrap", "ids"], properties: {
       eoa: { type: "string" }, safe: { type: "string" }, wrap: { type: "string" },
-      ids: { type: "array", items: { type: "number" } }, sponsor: { type: "string" } } },
+      ids: { type: "array", items: { type: "number" } }, sponsor: { type: "string" },
+      rpc: { type: "string", description: "optional, read-only: chain id, nonces and base fee" },
+      privateRpc: { type: "string", description: "private submission route with revert protection (default: Flashbots Protect on mainnet/Sepolia)" },
+      chainId: { type: "number" }, eoaNonce: { type: "number" }, sponsorNonce: { type: "number" },
+      gasLimit: { type: "number" }, maxFeeGwei: { type: "number" }, tipGwei: { type: "number" } } },
     handler: build_rescue_plan,
   },
 };
